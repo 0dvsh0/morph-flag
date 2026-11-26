@@ -1,0 +1,186 @@
+x-flagsmith-env: &flagsmith-env
+  DATABASE_URL: postgresql://postgres:password@postgres:5432/flagsmith
+  USE_POSTGRES_FOR_ANALYTICS: "true"
+  ENVIRONMENT: production
+  DJANGO_ALLOWED_HOSTS: "*"
+  FLAGSMITH_DOMAIN: localhost:8000
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-morphflag-flagsmith-dev-secret}
+  WAREHOUSE_CREDENTIALS_SECRET: ${WAREHOUSE_CREDENTIALS_SECRET:-morphflag-warehouse-dev-secret}
+  TASK_RUN_METHOD: SYNCHRONOUSLY
+  ALLOW_REGISTRATION_WITHOUT_INVITE: "true"
+  PREVENT_SIGNUP: "false"
+  ENABLE_TELEMETRY: "false"
+
+volumes:
+  pgdata:
+  morphflag_run:
+
+services:
+  postgres:
+    image: postgres:15.5-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: flagsmith
+      POSTGRES_USER: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d flagsmith -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  migrate-db:
+    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    command: ["migrate"]
+    restart: "no"
+    environment: *flagsmith-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  flagsmith:
+    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    command: ["serve"]
+    restart: unless-stopped
+    environment: *flagsmith-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  flagsmith-init:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile
+    command: ["node", "scripts/docker-flagsmith-init.mjs"]
+    restart: "no"
+    environment:
+      FLAGSMITH_API_URL: http://flagsmith:8000/api/v1/
+      FLAGSMITH_ADMIN_TOKEN: ${FLAGSMITH_ADMIN_TOKEN:-}
+      FLAGSMITH_ADMIN_TOKEN_FILE: /run/morphflag/admin-token
+      FLAGSMITH_ADMIN_EMAIL: ${FLAGSMITH_ADMIN_EMAIL:-admin@morphflag.local}
+      FLAGSMITH_ADMIN_PASSWORD: ${FLAGSMITH_ADMIN_PASSWORD:-MfControlPlane#2026!}
+      FLAGSMITH_ORG_NAME: MorphFlag
+    volumes:
+      - morphflag_run:/run/morphflag
+    depends_on:
+      flagsmith:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile
+    command: ["npx", "tsx", "scripts/bootstrap-flagsmith.ts"]
+    restart: "no"
+    environment:
+      FLAGSMITH_API_URL: http://flagsmith:8000/api/v1/
+      FLAGSMITH_ADMIN_TOKEN_FILE: /run/morphflag/admin-token
+      FLAGSMITH_ENV_KEY_FILE: /run/morphflag/env-key
+      FLAGSMITH_PROJECT_NAME: MorphFlag
+      FLAGSMITH_ENV_NAME: Development
+    volumes:
+      - morphflag_run:/run/morphflag
+    depends_on:
+      flagsmith:
+        condition: service_healthy
+      flagsmith-init:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+
+  defense-core:
+    build:
+      context: .
+      dockerfile: apps/defense-core/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      FLAGSMITH_API_URL: http://flagsmith:8000/api/v1/
+      FLAGSMITH_ENV_KEY_FILE: /run/morphflag/env-key
+      FLAGSMITH_ADMIN_TOKEN_FILE: /run/morphflag/admin-token
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-morphflag-internal-dev-token}
+    volumes:
+      - morphflag_run:/run/morphflag:ro
+    depends_on:
+      flagsmith:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  war-room:
+    build:
+      context: .
+      dockerfile: apps/war-room/Dockerfile
+      args:
+        NEXT_PUBLIC_DEFENSE_CORE_URL: ${NEXT_PUBLIC_DEFENSE_CORE_URL:-http://localhost:8080}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      defense-core:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
