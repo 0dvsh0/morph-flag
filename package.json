@@ -1,0 +1,32 @@
+{
+  "name": "morphflag",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MorphFlag - autonomous moving-target defense and AI swarm containment on self-hosted Flagsmith",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "bootstrap": "tsx scripts/bootstrap-flagsmith.ts",
+    "smoke": "tsx scripts/smoke-local-eval.ts",
+    "dev:defense-core": "npm run dev --workspace @morphflag/defense-core",
+    "dev:war-room": "npm run dev --workspace @morphflag/war-room",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc --noEmit -p tsconfig.scripts.json",
+    "test": "vitest run",
+    "test:m2": "vitest run tests/m2 --reporter=verbose",
+    "check": "npm run typecheck && tsx scripts/check-static.ts",
+    "build:war-room": "npm run build --workspace @morphflag/war-room"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "fast-check": "^3.23.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,11 @@
+.git
+.gitignore
+.kiro
+node_modules
+**/node_modules
+**/.next
+coverage
+dist
+*.tsbuildinfo
+.env
+.env.*
