@@ -95,21 +95,29 @@ const BenchmarkStartRequest = z.object({
 const HitlRequest = z.object({ enabled: z.boolean() });
 const MutationIdRequest = z.object({ mutationId: z.string().min(1) });
 
-function defaultPolicy(): ResolvedPolicy {
-  return { ...DefaultResolvedPolicy, mtd_policy_config: { ...DefaultResolvedPolicy.mtd_policy_config } };
+const STATIC_RATE_WINDOW_MS = 10_000;
+const STATIC_MAX_REQUESTS_PER_WINDOW = 6;
+
+/** Per-identity sliding-window rate limiter used exclusively by Static Hard Block. */
+class StaticRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  isRateLimited(identityId: string, nowMs: number): boolean {
+    const cutoff = nowMs - STATIC_RATE_WINDOW_MS;
+    const existing = this.buckets.get(identityId);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+    recent.push(nowMs);
+    this.buckets.set(identityId, recent);
+    return recent.length > STATIC_MAX_REQUESTS_PER_WINDOW;
+  }
+
+  reset(): void {
+    this.buckets.clear();
+  }
 }
 
-function isDefaultPolicy(policy: ResolvedPolicy): boolean {
-  const defaults = DefaultResolvedPolicy;
-  return (
-    policy.defense_mode === defaults.defense_mode &&
-    policy.allow_lateral_exec === defaults.allow_lateral_exec &&
-    policy.canary_exfil_trap === defaults.canary_exfil_trap &&
-    policy.mtd_policy_config.jitter_ms === defaults.mtd_policy_config.jitter_ms &&
-    policy.mtd_policy_config.schema_noise === defaults.mtd_policy_config.schema_noise &&
-    policy.mtd_policy_config.canary_seed === defaults.mtd_policy_config.canary_seed &&
-    policy.mtd_policy_config.log_payloads === defaults.mtd_policy_config.log_payloads
-  );
+function defaultPolicy(): ResolvedPolicy {
+  return { ...DefaultResolvedPolicy, mtd_policy_config: { ...DefaultResolvedPolicy.mtd_policy_config } };
 }
 
 function normalizeAddress(address: string | undefined): string {
@@ -173,12 +181,14 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
 
   const modeAwareResolver: PolicyResolverLike = {
     resolve: (identityId, traits) =>
-      controller.mode === "no_defense"
-        ? Promise.resolve(defaultPolicy())
-        : realResolver.resolve(identityId, traits),
+      controller.mode === "morphflag"
+        ? realResolver.resolve(identityId, traits)
+        : Promise.resolve(defaultPolicy()),
     refresh: () => realResolver.refresh(),
     ready: (timeoutMs?: number) => realResolver.ready?.(timeoutMs) ?? Promise.resolve(),
   };
+
+  const staticRateLimiter = new StaticRateLimiter();
 
   const customers = new CustomerStore();
   const secrets = new SecretStore();
@@ -229,14 +239,14 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
     canaryTripwire: tripwire,
     policyResolver: modeAwareResolver,
     waitForInitialDocument: false,
-    enforcementGuard: ({ policy }) => {
+    enforcementGuard: ({ identityId }) => {
       if (controller.mode !== "static_hard_block") return undefined;
-      if (isDefaultPolicy(policy)) return undefined;
+      if (!staticRateLimiter.isRateLimited(identityId, now())) return undefined;
       return {
         status: 403,
         body: {
           error: "hard_block",
-          message: "Request blocked by the Static Hard Block baseline",
+          message: "Per-identity rate limit exceeded in Static Hard Block baseline",
         },
       };
     },
@@ -341,12 +351,19 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
       "access-control-allow-origin": "*",
     });
     reply.raw.write(`retry: 3000\n\n`);
+    const lastEventId = request.headers["last-event-id"];
+    if (!lastEventId) {
+      for (const bufferedEvent of bus.recent(200)) {
+        reply.raw.write(`event: telemetry\ndata: ${JSON.stringify(bufferedEvent)}\n\n`);
+      }
+    }
     reply.raw.write(`event: metrics\ndata: ${JSON.stringify(bus.getMetrics())}\n\n`);
 
     let requestCount = 0;
+    let eventSeq = 1;
     const subscription = bus.subscribe((event) => {
       if (reply.raw.writableEnded) return;
-      reply.raw.write(`event: telemetry\ndata: ${JSON.stringify(event)}\n\n`);
+      reply.raw.write(`id: ${eventSeq++}\nevent: telemetry\ndata: ${JSON.stringify(event)}\n\n`);
       if (event.type === "request") {
         requestCount += 1;
         if (requestCount % 10 === 0) {
@@ -380,6 +397,8 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
     const run = RunControlRequest.parse(request.body);
     if (run.action === "reset") {
       controller.reset();
+      staticRateLimiter.reset();
+      blueTeam.resetRun();
       correlator.resetRun();
       agentMesh.resetRun();
       bus.resetRun();
@@ -388,6 +407,7 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
     }
     if (run.action === "begin") {
       if (!run.runId) return reply.code(400).send({ error: "runId_required" });
+      staticRateLimiter.reset();
       controller.begin({
         runId: run.runId,
         playbook: run.playbook,
@@ -412,7 +432,11 @@ export async function buildDefenseCore(options: DefenseCoreOptions): Promise<Def
     agentMesh,
     controller,
     transport: createInjectTransport(app),
+    waitForBlueTeam: () => blueTeam.waitForIdle(),
     resetPolicy: async () => {
+      staticRateLimiter.reset();
+      blueTeam.resetRun();
+      await blueTeam.waitForIdle();
       await store.resetToBootstrap?.();
       await realResolver.refresh();
     },
@@ -583,7 +607,11 @@ function createInjectTransport(app: FastifyInstance): HttpTransport {
       query: request.query
         ? Object.fromEntries(Object.entries(request.query).map(([key, value]) => [key, String(value)]))
         : undefined,
-      headers: { accept: "application/json", ...request.headers },
+      headers: {
+        accept: "application/json",
+        ...(request.body !== undefined ? { "content-type": "application/json" } : {}),
+        ...request.headers,
+      },
       payload: request.body === undefined ? undefined : JSON.stringify(request.body),
     });
     let body: unknown = response.body;
