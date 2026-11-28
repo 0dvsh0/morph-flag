@@ -19,6 +19,7 @@ export interface MetricSnapshot {
   total_requests: number;
   attack_requests: number;
   legitimate_requests: number;
+  attacker_key_rotations: number;
 }
 
 export interface PolicyChange {
@@ -94,6 +95,8 @@ export interface BenchmarkBundleRow {
   canary_bytes_exfiltrated: number;
   worm_R0: number;
   false_positive_rate: number;
+  canary_hits: number;
+  attacker_key_rotations: number;
   flagsmith_mutations_log: PolicyChange[];
 }
 
