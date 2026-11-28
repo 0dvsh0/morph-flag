@@ -305,6 +305,8 @@ export const BenchmarkBundleRow = z.object({
   canary_bytes_exfiltrated: z.number().int(),
   worm_R0: z.number(),
   false_positive_rate: z.number().min(0).max(1),
+  canary_hits: z.number().int().nonnegative().default(0),
+  attacker_key_rotations: z.number().int().nonnegative().default(0),
   flagsmith_mutations_log: z.array(PolicyChange),
 });
 export type BenchmarkBundleRow = z.infer<typeof BenchmarkBundleRow>;
@@ -333,6 +335,7 @@ export const MetricSnapshot = z.object({
   total_requests: z.number().int().nonnegative(),
   attack_requests: z.number().int().nonnegative(),
   legitimate_requests: z.number().int().nonnegative(),
+  attacker_key_rotations: z.number().int().nonnegative().default(0),
 });
 export type MetricSnapshot = z.infer<typeof MetricSnapshot>;
 
