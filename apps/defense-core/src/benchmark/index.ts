@@ -73,6 +73,7 @@ export interface BenchmarkLabOptions {
   controller: RunController;
   transport: HttpTransport;
   resetPolicy?: () => Promise<void>;
+  waitForBlueTeam?: () => Promise<void>;
   runner?: ScriptedRunner;
   modeTimeoutMs?: number;
 }
@@ -222,13 +223,20 @@ export class BenchmarkLab {
     }
 
     const status: RunStatus = run.status;
+    if (mode === "morphflag") {
+      await this.options.waitForBlueTeam?.();
+    }
     bus.endRun(status === "complete" ? "complete" : "failed");
     controller.end(status === "complete" ? "complete" : "failed");
+    const metrics = {
+      ...computeMetrics(bus.getTimeline()),
+      attacker_key_rotations: run.timeline.filter((entry) => entry.type === "key_rotation").length,
+    };
     return {
       mode,
       status: status === "complete" ? "complete" : "failed",
       error: run.error,
-      metrics: computeMetrics(bus.getTimeline()),
+      metrics,
       simTimeline: run.timeline,
       defenseTimeline: bus.getTimeline(),
       mutations: bus.getPolicyMutations(),
@@ -249,6 +257,8 @@ export class BenchmarkLab {
         canary_bytes_exfiltrated: result.metrics.canary_bytes_exfiltrated,
         worm_R0: result.metrics.worm_R0,
         false_positive_rate: result.metrics.false_positive_rate,
+        canary_hits: result.metrics.canary_hits,
+        attacker_key_rotations: result.metrics.attacker_key_rotations,
         flagsmith_mutations_log: result.mutations,
       });
     }
@@ -272,6 +282,8 @@ export function bundleToCsv(bundle: BenchmarkBundleType): string {
     "MTTC_ms",
     "real_bytes_leaked",
     "canary_bytes_exfiltrated",
+    "canary_hits",
+    "attacker_key_rotations",
     "worm_R0",
     "false_positive_rate",
     "flagsmith_mutations_log",
@@ -286,6 +298,8 @@ export function bundleToCsv(bundle: BenchmarkBundleType): string {
         row.MTTC_ms === null ? "not_contained" : String(row.MTTC_ms),
         String(row.real_bytes_leaked),
         String(row.canary_bytes_exfiltrated),
+        String(row.canary_hits),
+        String(row.attacker_key_rotations),
         String(row.worm_R0),
         String(row.false_positive_rate),
         csvEscape(JSON.stringify(row.flagsmith_mutations_log)),
