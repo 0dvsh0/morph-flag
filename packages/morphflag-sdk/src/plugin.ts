@@ -66,6 +66,7 @@ interface RequestState {
   policy: ResolvedPolicy;
   clusterId?: string;
   startedAt: number;
+  admittedAt?: number;
   telemetrySent: boolean;
   canaryTokens: number;
   now: () => number;
@@ -249,6 +250,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
     }
 
     if (policy.defense_mode !== "honeypot") {
+      state.admittedAt = state.now();
       return;
     }
 
@@ -263,6 +265,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
         clusterId: state.clusterId,
         identityId: state.identityId,
       });
+      const containmentTs = state.now();
       const delay =
         options.honeypot.latencyModel.sample(state.routeKey, options.timing?.random ?? Math.random) +
         sampleJitterDelay(policy.mtd_policy_config.jitter_ms, options.timing?.random ?? Math.random);
@@ -278,6 +281,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
         status: honeypotResponse.status,
         bytes: Buffer.byteLength(JSON.stringify(honeypotResponse.body), "utf8"),
         dataClass: "synthetic",
+        overrideTs: containmentTs,
       });
     } catch (error) {
       if (error instanceof HoneypotValidationError) {
@@ -318,6 +322,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
     if (!state || state.telemetrySent) return payload;
 
     let outgoing = payload;
+    let mutateContainmentTs: number | undefined;
     if (state.policy.defense_mode === "mutate") {
       if (state.policy.mtd_policy_config.schema_noise && reply.statusCode < 400) {
         const text = payloadToText(payload);
@@ -330,6 +335,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
           }
         }
       }
+      mutateContainmentTs = state.now();
       await (options.timing?.sleep ?? defaultSleep)(
         sampleJitterDelay(state.policy.mtd_policy_config.jitter_ms, options.timing?.random ?? Math.random),
       );
@@ -343,6 +349,7 @@ const plugin: FastifyPluginAsync<MorphflagOptions> = async (fastify, options) =>
       status: reply.statusCode,
       bytes,
       dataClass: reply.statusCode < 400 ? "real" : "none",
+      overrideTs: mutateContainmentTs ?? state.admittedAt,
     });
     return outgoing;
   });
@@ -418,6 +425,7 @@ interface RequestEmission {
   status: number;
   bytes: number;
   dataClass: "real" | "synthetic" | "none";
+  overrideTs?: number;
 }
 
 function emitRequest(
@@ -427,9 +435,11 @@ function emitRequest(
   emission: RequestEmission,
 ): void {
   const path = request.url.split("?")[0] ?? request.url;
+  const completedAt = state.now();
+  const ts = emission.overrideTs ?? completedAt;
   safeEmit(telemetry, {
     type: "request",
-    ts: state.now(),
+    ts,
     identityId: state.identityId,
     clusterId: state.clusterId,
     endpoint: `${request.method} ${path}`,
@@ -441,7 +451,7 @@ function emitRequest(
     bytes: emission.bytes,
     dataClass: emission.dataClass,
     canaryTokens: state.canaryTokens,
-    latencyMs: Math.max(0, state.now() - state.startedAt),
+    latencyMs: Math.max(0, completedAt - state.startedAt),
   });
 }
 
