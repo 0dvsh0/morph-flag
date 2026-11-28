@@ -166,6 +166,8 @@ services:
       dockerfile: apps/war-room/Dockerfile
       args:
         NEXT_PUBLIC_DEFENSE_CORE_URL: ${NEXT_PUBLIC_DEFENSE_CORE_URL:-http://localhost:8080}
+    environment:
+      DEFENSE_CORE_INTERNAL_URL: http://defense-core:8080
     restart: unless-stopped
     ports:
       - "3000:3000"

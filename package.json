@@ -11,6 +11,7 @@
   "scripts": {
     "bootstrap": "tsx scripts/bootstrap-flagsmith.ts",
     "smoke": "tsx scripts/smoke-local-eval.ts",
+    "demo:live-attack": "tsx scripts/live-attack.ts",
     "dev:defense-core": "npm run dev --workspace @morphflag/defense-core",
     "dev:war-room": "npm run dev --workspace @morphflag/war-room",
     "typecheck": "npm run typecheck --workspaces --if-present && tsc --noEmit -p tsconfig.scripts.json",
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@types/node": "^22.10.2",
     "fast-check": "^3.23.2",
+    "playwright": "^1.65.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^3.2.4"

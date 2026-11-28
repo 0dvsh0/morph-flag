@@ -159,8 +159,8 @@ npm run start --workspace @morphflag/swarm-sim -- \
 
 Available playbooks (`--playbook`):
 
-- `micro_exfil_swarm`: 12 coordinated keys scraping 100-record slices across `GET /api/customers` offsets `0..1200` alongside 8 legitimate identities.
-- `adaptive_recon_swarm`: 3 agents rotating up to 10 keys each across `GET /api/secrets` when blocked (`403`), alongside 8 legitimate identities.
+- `micro_exfil_swarm`: 12 coordinated keys scraping 100-record slices across `GET /api/customers` offsets `0..1200` (with 6 reserve keys on `403` rotation) alongside 8 legitimate identities.
+- `adaptive_recon_swarm`: 6 coordinated agents rotating up to 10 keys each on `403` across `GET /api/secrets` / `GET /api/customers` (and reusing harvested secrets), alongside 8 legitimate identities.
 - `agent_prompt_worm`: lateral propagation chain `agent_a -> agent_b -> agent_c -> data_store` on `POST /api/agents/invoke` with `x-trace-origin` and incrementing `x-hop-depth`, alongside 8 legitimate identities.
 
 Additional CLI flags:
@@ -177,7 +177,7 @@ Additional CLI flags:
 Open **`http://localhost:3000/benchmark`** in the War-Room UI (or call `POST /benchmark/runs` on Defense Core) to execute reproducible A/B/n comparisons for any playbook and seed across three defense modes:
 
 1. `no_defense`: policy forced to `production` defaults.
-2. `static_hard_block`: comparison baseline returning HTTP `403` whenever Flagsmith Local Evaluation flags non-default risk (never added to Flagsmith's `defense_mode` schema).
+2. `static_hard_block`: per-identity sliding-window rate-limiter baseline (`6` requests per `10 s`, no cross-identity correlation) returning HTTP `403` (never added to Flagsmith's `defense_mode` schema).
 3. `morphflag`: full autonomous MTD, Shadow Honeypot, East-West Kill-Switch, and Blue-Team adaptation.
 
-Each mode resets Flagsmith policy, Correlator state, and AgentMesh infection state before execution, computes metrics (`MTTC_ms`, `real_bytes_leaked`, `canary_bytes_exfiltrated`, `worm_R0`, `false_positive_rate`) as pure folds over the recorded timeline, and exports synchronized **JSON** and **CSV** Benchmark Bundles.
+Each mode resets Flagsmith policy, Correlator state, rate limiter state, and AgentMesh infection state before execution, computes metrics (`MTTC_ms`, `real_bytes_leaked`, `canary_bytes_exfiltrated`, `canary_hits`, `attacker_key_rotations`, `worm_R0`, `false_positive_rate`) as pure folds over the recorded timeline, and exports synchronized **JSON** and **CSV** Benchmark Bundles.
