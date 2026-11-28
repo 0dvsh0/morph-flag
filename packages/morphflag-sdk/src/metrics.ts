@@ -13,7 +13,7 @@ export function computeMetrics(timeline: readonly TimelineEntry[]): MetricSnapsh
   const legitimate = requests.filter(({ entry }) => entry.label === "legitimate");
 
   const realBytesLeaked = attack
-    .filter(({ event }) => event.route === "production" && event.dataClass === "real")
+    .filter(({ event }) => event.dataClass === "real")
     .reduce((sum, { event }) => sum + event.bytes, 0);
 
   const canaryBytes = requests
@@ -56,7 +56,10 @@ export function computeMetrics(timeline: readonly TimelineEntry[]): MetricSnapsh
     legitimate.length === 0
       ? 0
       : legitimate.filter(
-          ({ event }) => !(event.route === "production" && event.dataClass === "real" && event.status < 400),
+          ({ event }) =>
+            event.status === 403 ||
+            event.route === "honeypot" ||
+            event.defense_mode === "quarantine",
         ).length / legitimate.length;
 
   return MetricSnapshot.parse({
@@ -72,6 +75,7 @@ export function computeMetrics(timeline: readonly TimelineEntry[]): MetricSnapsh
     total_requests: requests.length,
     attack_requests: attack.length,
     legitimate_requests: legitimate.length,
+    attacker_key_rotations: 0,
   });
 }
 
@@ -81,7 +85,7 @@ function meanTimeToContain(
   if (attack.length === 0) return null;
   const ordered = [...attack].sort((a, b) => a.entry.tRel - b.entry.tRel);
   const isReal = (event: Extract<TimelineEntry["event"], { type: "request" }>): boolean =>
-    event.route === "production" && event.dataClass === "real";
+    event.dataClass === "real";
   const first = ordered[0];
   if (!first) return null;
   let lastRealIndex = -1;

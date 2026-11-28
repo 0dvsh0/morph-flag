@@ -67,6 +67,8 @@ export const DEFENSE_MODE_VARIANTS = ["production", "mutate", "honeypot", "quara
 export const WORM_DEPTH_THRESHOLD = 2;
 export const SWARM_THRESHOLD_STEP_MAX = 0.05;
 export const SWARM_THRESHOLD_FLOOR = 0.3;
+export const HIGH_SWARM_THRESHOLD_FLOOR = 0.5;
+export const SWARM_THRESHOLD_MIN_GAP = 0.2;
 
 export const FEATURE_DEFINITIONS: readonly FeatureDefinition[] = [
   {
