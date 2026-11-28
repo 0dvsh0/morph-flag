@@ -1,6 +1,8 @@
 import {
   DEFAULT_MTD_POLICY_CONFIG_JSON,
+  HIGH_SWARM_THRESHOLD_FLOOR,
   SWARM_THRESHOLD_FLOOR,
+  SWARM_THRESHOLD_MIN_GAP,
   SWARM_THRESHOLD_STEP_MAX,
   WORM_DEPTH_THRESHOLD,
   fnv1a32,
@@ -135,6 +137,10 @@ function wormChange(diagnosis: Diagnosis, snapshot: PolicySnapshot): PolicyChang
   return changes;
 }
 
+function roundThreshold(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
 function thresholdChange(diagnosis: Diagnosis, snapshot: PolicySnapshot): PolicyChange | undefined {
   if (
     diagnosis.attackClass !== "micro_exfil_swarm" &&
@@ -146,8 +152,11 @@ function thresholdChange(diagnosis: Diagnosis, snapshot: PolicySnapshot): Policy
   const suspect = snapshot.segments[SUSPECT_SEGMENT]?.ruleValues.swarm_score;
   if (typeof high !== "number" || typeof suspect !== "number") return undefined;
 
-  const suspectCandidate = suspect - SWARM_THRESHOLD_STEP_MAX;
-  if (suspectCandidate >= SWARM_THRESHOLD_FLOOR && high > suspectCandidate) {
+  const suspectCandidate = roundThreshold(suspect - SWARM_THRESHOLD_STEP_MAX);
+  if (
+    suspectCandidate >= SWARM_THRESHOLD_FLOOR &&
+    roundThreshold(high - suspectCandidate) >= SWARM_THRESHOLD_MIN_GAP
+  ) {
     return {
       target: `segment:${SUSPECT_SEGMENT}:rule:swarm_score`,
       before: suspect,
@@ -155,14 +164,16 @@ function thresholdChange(diagnosis: Diagnosis, snapshot: PolicySnapshot): Policy
     };
   }
 
-  const highCandidate =
-    high - SWARM_THRESHOLD_STEP_MAX > suspect
+  const highCandidate = roundThreshold(
+    high - SWARM_THRESHOLD_STEP_MAX >= HIGH_SWARM_THRESHOLD_FLOOR
       ? high - SWARM_THRESHOLD_STEP_MAX
-      : (high + suspect) / 2;
+      : HIGH_SWARM_THRESHOLD_FLOOR,
+  );
   if (
-    highCandidate > suspect &&
-    highCandidate >= SWARM_THRESHOLD_FLOOR &&
-    high - highCandidate <= SWARM_THRESHOLD_STEP_MAX
+    highCandidate < high &&
+    highCandidate >= HIGH_SWARM_THRESHOLD_FLOOR &&
+    roundThreshold(highCandidate - suspect) >= SWARM_THRESHOLD_MIN_GAP &&
+    roundThreshold(high - highCandidate) <= SWARM_THRESHOLD_STEP_MAX
   ) {
     return {
       target: `segment:${HIGH_SEGMENT}:rule:swarm_score`,

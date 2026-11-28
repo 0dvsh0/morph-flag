@@ -921,6 +921,22 @@ export class FlagsmithManagementPolicyStore implements PolicyStore {
   }
 
   private async request<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+    const maxTries = method === "GET" ? 2 : 1;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxTries; attempt += 1) {
+      try {
+        return await this.requestOnce<T>(method, path, body);
+      } catch (error) {
+        lastError = error;
+        if (error instanceof PolicyStoreError || attempt >= maxTries) {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  private async requestOnce<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
     const base = this.options.baseUrl.endsWith("/") ? this.options.baseUrl : `${this.options.baseUrl}/`;
     const url =
       path.startsWith("http://") || path.startsWith("https://") ? path : new URL(path, base).toString();

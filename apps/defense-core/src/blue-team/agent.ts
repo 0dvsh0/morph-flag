@@ -15,6 +15,8 @@ import { PolicyStoreError, type PolicySnapshot, type PolicyStore } from "./polic
 const HITL_TIMEOUT_MS = 120_000;
 const ATTEMPT_TIMEOUT_MS = 5_000;
 const MAX_ATTEMPTS = 3;
+const THRESHOLD_COOLDOWN_MS = 5_000;
+const CANARY_COOLDOWN_MS = 30_000;
 
 export interface MutationRecord {
   id: string;
@@ -67,6 +69,9 @@ export class BlueTeamAgent {
   private readonly pending = new Map<string, PendingMutation>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private lastMutationAt = new Map<string, number>();
+  private lastActionAt = new Map<string, number>();
+  private queueTail: Promise<void> = Promise.resolve();
+  private epoch = 0;
 
   constructor(options: BlueTeamOptions) {
     this.store = options.store;
@@ -101,10 +106,38 @@ export class BlueTeamAgent {
     return this.records.some((record) => !record.rolledBack);
   }
 
+  resetRun(): void {
+    this.epoch += 1;
+    this.records.length = 0;
+    this.lastMutationAt.clear();
+    this.lastActionAt.clear();
+    for (const id of [...this.pending.keys()]) {
+      this.removePending(id);
+    }
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.queueTail;
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queueTail.then(task, task);
+    this.queueTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async onAlert(alert: ClusterAlert): Promise<void> {
-    const snapshot = await this.store.snapshot();
-    if (!isHighSeverity(alert.traits, snapshot)) return;
-    await this.process(alert, snapshot, false);
+    const scheduledEpoch = this.epoch;
+    const alertTs = this.now();
+    await this.enqueue(async () => {
+      if (scheduledEpoch !== this.epoch) return;
+      const snapshot = await this.store.snapshot();
+      if (!isHighSeverity(alert.traits, snapshot)) return;
+      await this.process(alert, snapshot, false, alertTs);
+    });
   }
 
   async onCanaryAlert(alert: {
@@ -113,36 +146,43 @@ export class BlueTeamAgent {
     token: string;
     matchType: "reuse" | "echo" | "egress";
   }): Promise<void> {
-    const clusterId = alert.clusterId ?? alert.identityId;
-    const stats = this.getClusterStats(clusterId);
-    const traits: LiveTraits = {
-      ...(stats?.traits ?? this.getTraits(alert.identityId)),
-      canary_triggered: true,
-    };
-    const clusterAlert: ClusterAlert = {
-      type: "cluster_alert",
-      ts: this.now(),
-      clusterId,
-      identityIds: stats?.identityIds ?? [alert.identityId],
-      traits,
-    };
-    const snapshot = await this.store.snapshot();
-    await this.process(clusterAlert, snapshot, true);
+    const scheduledEpoch = this.epoch;
+    const alertTs = this.now();
+    await this.enqueue(async () => {
+      if (scheduledEpoch !== this.epoch) return;
+      const clusterId = alert.clusterId ?? alert.identityId;
+      const stats = this.getClusterStats(clusterId);
+      const traits: LiveTraits = {
+        ...(stats?.traits ?? this.getTraits(alert.identityId)),
+        canary_triggered: true,
+      };
+      const clusterAlert: ClusterAlert = {
+        type: "cluster_alert",
+        ts: alertTs,
+        clusterId,
+        identityIds: stats?.identityIds ?? [alert.identityId],
+        traits,
+      };
+      const snapshot = await this.store.snapshot();
+      await this.process(clusterAlert, snapshot, true, alertTs);
+    });
   }
 
   async approve(mutationId: string): Promise<boolean> {
-    this.expireElapsed();
-    const pending = this.pending.get(mutationId);
-    if (!pending) return false;
-    this.removePending(mutationId);
-    safeEmit(this.telemetry, {
-      type: "hitl_resolved",
-      ts: this.now(),
-      mutationId,
-      decision: "approved",
+    return this.enqueue(async () => {
+      this.expireElapsed();
+      const pending = this.pending.get(mutationId);
+      if (!pending) return false;
+      this.removePending(mutationId);
+      safeEmit(this.telemetry, {
+        type: "hitl_resolved",
+        ts: this.now(),
+        mutationId,
+        decision: "approved",
+      });
+      await this.apply(pending.diagnosis, pending.changes, "human_operator");
+      return true;
     });
-    await this.apply(pending.diagnosis, pending.changes, "human_operator");
-    return true;
   }
 
   async reject(mutationId: string): Promise<boolean> {
@@ -175,6 +215,10 @@ export class BlueTeamAgent {
   }
 
   async rollback(): Promise<RollbackResult> {
+    return this.enqueue(async () => this.performRollback());
+  }
+
+  private async performRollback(): Promise<RollbackResult> {
     const record = [...this.records].reverse().find((candidate) => !candidate.rolledBack);
     if (!record) return { status: "nothing_to_rollback" };
 
@@ -203,6 +247,10 @@ export class BlueTeamAgent {
     }
 
     record.rolledBack = true;
+    for (const change of record.changes) {
+      this.lastActionAt.delete(actionCooldownKey(record.diagnosis.clusterId, change.target));
+    }
+    this.lastMutationAt.delete(record.diagnosis.clusterId);
     safeEmit(this.telemetry, {
       type: "policy_mutation",
       ts: this.now(),
@@ -215,11 +263,15 @@ export class BlueTeamAgent {
     return { status: "rolled_back", mutationId: record.id, changes: inverse };
   }
 
-  private async process(alert: ClusterAlert, snapshot: PolicySnapshot, force: boolean): Promise<void> {
+  private async process(
+    alert: ClusterAlert,
+    snapshot: PolicySnapshot,
+    force: boolean,
+    alertTs = this.now(),
+  ): Promise<void> {
     if (!force) {
-      const clusterId = alert.clusterId;
-      const last = this.lastMutationAt.get(clusterId) ?? 0;
-      if (this.now() - last < 1000) return;
+      const last = this.lastMutationAt.get(alert.clusterId) ?? 0;
+      if (last > 0 && alertTs - last < THRESHOLD_COOLDOWN_MS) return;
     }
 
     const stats =
@@ -231,8 +283,10 @@ export class BlueTeamAgent {
         complementaryRanges: false,
         observations: [],
       };
-    const diagnosis = diagnose(alert, stats, this.now());
-    const changes = planMutation(diagnosis, snapshot);
+    const diagnosis = diagnose(alert, stats, alertTs);
+    const planned = planMutation(diagnosis, snapshot);
+    const changes = planned ? this.filterCooledDown(diagnosis.clusterId, planned, alertTs) : null;
+    if (planned && (!changes || changes.length === 0)) return;
 
     safeEmit(this.telemetry, {
       type: "diagnosis",
@@ -250,7 +304,25 @@ export class BlueTeamAgent {
       return;
     }
 
-    await this.apply(diagnosis, changes, "blue_team_agent");
+    await this.apply(diagnosis, changes, "blue_team_agent", alertTs);
+  }
+
+  private filterCooledDown(
+    clusterId: string,
+    changes: PolicyChange[],
+    now: number,
+  ): PolicyChange[] {
+    return changes.filter((change) => {
+      const key = actionCooldownKey(clusterId, change.target);
+      const last = this.lastActionAt.get(key);
+      if (last === undefined) return true;
+      const cooldown = change.target.includes(":override:mtd_policy_config")
+        ? CANARY_COOLDOWN_MS
+        : change.target.endsWith(":rule:swarm_score")
+          ? THRESHOLD_COOLDOWN_MS
+          : 0;
+      return cooldown === 0 || now - last >= cooldown;
+    });
   }
 
   private queue(diagnosis: Diagnosis, changes: PolicyChange[]): void {
@@ -292,6 +364,7 @@ export class BlueTeamAgent {
     diagnosis: Diagnosis,
     changes: PolicyChange[],
     actor: "blue_team_agent" | "human_operator",
+    cooldownTs = this.now(),
   ): Promise<boolean> {
     try {
       await this.applyWithRetries(changes);
@@ -314,7 +387,10 @@ export class BlueTeamAgent {
       rolledBack: false,
     };
     this.records.push(record);
-    this.lastMutationAt.set(diagnosis.clusterId, record.ts);
+    this.lastMutationAt.set(diagnosis.clusterId, cooldownTs);
+    for (const change of record.changes) {
+      this.lastActionAt.set(actionCooldownKey(diagnosis.clusterId, change.target), cooldownTs);
+    }
     safeEmit(this.telemetry, {
       type: "policy_mutation",
       ts: record.ts,
@@ -359,6 +435,16 @@ export class BlueTeamAgent {
       // Refresh failures are reported by the resolver; the mutation stands.
     }
   }
+}
+
+function actionCooldownKey(_clusterId: string, target: string): string {
+  if (target.endsWith(":rule:swarm_score")) {
+    return "global|threshold";
+  }
+  if (target.includes(":override:mtd_policy_config")) {
+    return "global|canary_seed";
+  }
+  return target;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
