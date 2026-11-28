@@ -55,6 +55,10 @@ export class EventTimeline {
     this.add({ type: "infection", agent, source, tRel });
   }
 
+  keyRotation(burnedIdentity: string, newIdentity: string, tRel?: number): void {
+    this.add({ type: "key_rotation", identity: burnedIdentity, newIdentity, tRel });
+  }
+
   error(message: string): void {
     this.add({ type: "error", message });
   }

@@ -47,6 +47,7 @@ export type TimelineEntryType =
   | "run_start"
   | "request"
   | "infection"
+  | "key_rotation"
   | "run_end"
   | "error";
 
@@ -62,6 +63,7 @@ export interface SimTimelineEntry {
   latencyMs?: number;
   agent?: string;
   source?: string;
+  newIdentity?: string;
   message?: string;
 }
 

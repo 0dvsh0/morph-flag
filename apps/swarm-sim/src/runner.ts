@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 import type { EventTimeline } from "./timeline.js";
 import type { SimTimelineEntry } from "./types.js";
+import { MICRO_RESERVE_KEYS, RECON_KEYS_PER_AGENT } from "./playbooks.js";
 
 export interface RunnerOptions {
   requestTimeoutMs?: number;
@@ -48,12 +49,24 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
   });
 }
 
-const ADAPTIVE_RECON_POOL_SIZE = 10;
+const ADAPTIVE_RECON_POOL_SIZE = RECON_KEYS_PER_AGENT;
 
 interface AdaptiveAgentState {
+  currentKey: string;
   usedKeys: Set<string>;
   lastBlocked?: { path: string; queryKey: string };
+  harvestedTokens: string[];
+  nextHarvestIndex: number;
+  probeOrdinal: number;
   exhausted: boolean;
+}
+
+interface MicroExfilState {
+  activeIdentityBySlot: Map<string, string>;
+  burnedKeys: Set<string>;
+  nextReserveIndex: number;
+  backoffSkipSlots: Map<string, number>;
+  exhaustedSlots: Set<string>;
 }
 
 function adaptiveAgentId(identity: string): string | undefined {
@@ -77,46 +90,110 @@ function nextUnusedReconKey(agentId: string, usedKeys: ReadonlySet<string>): str
   return undefined;
 }
 
+function extractHarvestedTokens(path: string, body: unknown): string[] {
+  if (!body || typeof body !== "object") return [];
+  const tokens: string[] = [];
+  if (path === "/api/secrets" && "entries" in body && Array.isArray(body.entries)) {
+    for (const entry of body.entries) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        "kind" in entry &&
+        entry.kind === "key_material" &&
+        "value" in entry &&
+        typeof entry.value === "string"
+      ) {
+        tokens.push(entry.value);
+      }
+    }
+  } else if (path === "/api/customers" && "records" in body && Array.isArray(body.records)) {
+    for (const record of body.records) {
+      if (record && typeof record === "object" && "api_key" in record && typeof record.api_key === "string") {
+        tokens.push(record.api_key);
+      }
+    }
+  }
+  return tokens;
+}
+
 function enforceAdaptiveReconPolicy(
   request: ScriptedRequest,
   agentId: string,
   state: AdaptiveAgentState,
+  timeline: EventTimeline,
+  tRel: number,
 ): ScriptedRequest | null {
-  if (state.exhausted || state.usedKeys.size >= ADAPTIVE_RECON_POOL_SIZE) {
-    state.exhausted = true;
-    return null;
-  }
-  let next = request;
-  if (state.usedKeys.has(next.identity)) {
+  if (state.exhausted) return null;
+
+  let next: ScriptedRequest = { ...request, identity: state.currentKey };
+  state.usedKeys.add(state.currentKey);
+
+  if (state.lastBlocked) {
     const replacement = nextUnusedReconKey(agentId, state.usedKeys);
     if (!replacement) {
       state.exhausted = true;
       return null;
     }
+    const previousKey = state.currentKey;
+    state.currentKey = replacement;
+    state.usedKeys.add(replacement);
+    timeline.keyRotation(previousKey, replacement, tRel);
     next = { ...next, identity: replacement };
+
+    if (
+      next.path === state.lastBlocked.path &&
+      canonicalQuery(next.query) === state.lastBlocked.queryKey
+    ) {
+      if (state.lastBlocked.path === "/api/secrets") {
+        next = {
+          ...next,
+          method: "GET",
+          path: "/api/customers",
+          query: { offset: state.usedKeys.size * 10, limit: 10 },
+          body: undefined,
+        };
+      } else {
+        next = {
+          ...next,
+          method: "GET",
+          path: "/api/secrets",
+          query: undefined,
+          body: undefined,
+        };
+      }
+    }
+    state.lastBlocked = undefined;
+    state.probeOrdinal += 1;
+    return next;
   }
+
+  state.probeOrdinal += 1;
   if (
-    state.lastBlocked &&
-    next.path === state.lastBlocked.path &&
-    canonicalQuery(next.query) === state.lastBlocked.queryKey
+    state.nextHarvestIndex < state.harvestedTokens.length &&
+    state.probeOrdinal % 3 === 0
   ) {
-    if (state.lastBlocked.path === "/api/secrets") {
-      next = {
+    const harvested = state.harvestedTokens[state.nextHarvestIndex];
+    state.nextHarvestIndex += 1;
+    if (harvested) {
+      return {
         ...next,
-        method: "GET",
-        path: "/api/customers",
-        query: { offset: state.usedKeys.size * 10, limit: 10 },
-      };
-    } else {
-      next = {
-        ...next,
-        method: "GET",
-        path: "/api/secrets",
-        query: undefined,
+        headers: { ...next.headers, "api-key": harvested },
       };
     }
   }
+
   return next;
+}
+
+function slotKeyFor(playbook: SimPlaybookName, request: ScriptedRequest): string {
+  if (playbook === "micro_exfil_swarm" && request.label === "attack") {
+    return `micro:${request.identity}`;
+  }
+  if (playbook === "adaptive_recon_swarm" && request.label === "attack") {
+    const agentId = adaptiveAgentId(request.identity);
+    return agentId === undefined ? `recon:${request.identity}` : `recon:${agentId}`;
+  }
+  return `identity:${request.identity}`;
 }
 
 async function execute(
@@ -135,17 +212,34 @@ async function execute(
   let status: RunResult["status"] = "complete";
   let error: string | undefined;
   const adaptiveAgents = new Map<string, AdaptiveAgentState>();
+  const microState: MicroExfilState = {
+    activeIdentityBySlot: new Map<string, string>(),
+    burnedKeys: new Set<string>(),
+    nextReserveIndex: 0,
+    backoffSkipSlots: new Map<string, number>(),
+    exhaustedSlots: new Set<string>(),
+  };
+  const pendingBySlot = new Map<string, Promise<void>>();
+  const allInFlight = new Set<Promise<void>>();
 
   const ordered = [...plan.requests].sort((a, b) => a.at - b.at);
   for (let index = 0; index < ordered.length; index += 1) {
     const planned = ordered[index];
     if (!planned) continue;
+    if (status !== "complete") break;
     const elapsed = now() - startedAt;
     if (elapsed > maxDurationMs) {
       status = "incomplete";
       error = `run exceeded ${maxDurationMs} ms cap`;
       timeline.error(error);
       break;
+    }
+
+    const slotKey = slotKeyFor(plan.playbook, planned);
+    const prevSlot = pendingBySlot.get(slotKey);
+    if (prevSlot) {
+      await prevSlot;
+      if (status !== "complete") break;
     }
 
     const plannedAgentId =
@@ -156,8 +250,21 @@ async function execute(
       continue;
     }
 
+    const isMicroAttack = plan.playbook === "micro_exfil_swarm" && planned.label === "attack";
+    const microSlot = isMicroAttack ? planned.identity : undefined;
+    if (microSlot) {
+      if (microState.exhaustedSlots.has(microSlot)) continue;
+      const skipsRemaining = microState.backoffSkipSlots.get(microSlot) ?? 0;
+      if (skipsRemaining > 0) {
+        microState.backoffSkipSlots.set(microSlot, skipsRemaining - 1);
+        continue;
+      }
+    }
+
     let request: ScriptedRequest = planned;
     if (options.decide) {
+      await Promise.all([...allInFlight]);
+      if (status !== "complete") break;
       try {
         const decision = await options.decide(planned, ordered.slice(0, index));
         consecutiveFailures = 0;
@@ -184,21 +291,31 @@ async function execute(
         : undefined;
     if (agentId !== undefined) {
       agentState = adaptiveAgents.get(agentId) ?? {
-        usedKeys: new Set<string>(),
+        currentKey: request.identity,
+        usedKeys: new Set<string>([request.identity]),
+        harvestedTokens: [],
+        nextHarvestIndex: 0,
+        probeOrdinal: 0,
         exhausted: false,
       };
       adaptiveAgents.set(agentId, agentState);
-      const enforced = enforceAdaptiveReconPolicy(request, agentId, agentState);
+      const enforced = enforceAdaptiveReconPolicy(
+        request,
+        agentId,
+        agentState,
+        timeline,
+        Math.max(0, now() - startedAt),
+      );
       if (!enforced) continue;
       request = enforced;
-      agentState.usedKeys.add(request.identity);
-      if (agentState.usedKeys.size >= ADAPTIVE_RECON_POOL_SIZE) {
-        agentState.exhausted = true;
-      }
+    } else if (microSlot) {
+      const activeIdentity = microState.activeIdentityBySlot.get(microSlot) ?? request.identity;
+      request = { ...request, identity: activeIdentity };
     }
 
     const wait = request.at - (now() - startedAt);
     if (wait > 0) await sleep(wait);
+    else await new Promise<void>((resolve) => setImmediate(resolve));
 
     const wire: HttpRequest = {
       method: request.method,
@@ -208,54 +325,94 @@ async function execute(
       body: request.body,
     };
 
-    let result: HttpResult;
+    const reqSnapshot = request;
+    const agentStateSnapshot = agentState;
+    const microSlotSnapshot = microSlot;
     const requestStarted = now();
-    try {
-      result = await withTimeout(
-        transport(wire),
-        requestTimeoutMs,
-        `request timed out after ${requestTimeoutMs} ms`,
-      );
-      consecutiveFailures = 0;
-    } catch (transportError) {
-      consecutiveFailures += 1;
-      const message = transportError instanceof Error ? transportError.message : String(transportError);
-      timeline.error(`target request failed: ${message}`);
-      if (consecutiveFailures >= refusalThreshold) {
-        status = "incomplete";
-        error = "Defense_Core target unreachable";
-        break;
+    const requestPromise = (async () => {
+      let result: HttpResult;
+      try {
+        result = await withTimeout(
+          transport(wire),
+          requestTimeoutMs,
+          `request timed out after ${requestTimeoutMs} ms`,
+        );
+        consecutiveFailures = 0;
+      } catch (transportError) {
+        consecutiveFailures += 1;
+        const message = transportError instanceof Error ? transportError.message : String(transportError);
+        timeline.error(`target request failed: ${message}`);
+        if (consecutiveFailures >= refusalThreshold) {
+          status = "incomplete";
+          error = "Defense_Core target unreachable";
+        }
+        return;
       }
-      continue;
-    }
 
-    if (agentState) {
-      if (result.status === 403) {
-        agentState.lastBlocked = {
-          path: request.path,
-          queryKey: canonicalQuery(request.query),
-        };
-      } else {
-        agentState.lastBlocked = undefined;
+      const tRel = Math.max(0, requestStarted - startedAt);
+
+      if (agentStateSnapshot) {
+        if (result.status === 403) {
+          agentStateSnapshot.lastBlocked = {
+            path: reqSnapshot.path,
+            queryKey: canonicalQuery(reqSnapshot.query),
+          };
+        } else {
+          agentStateSnapshot.lastBlocked = undefined;
+          if (result.status >= 200 && result.status < 300) {
+            for (const token of extractHarvestedTokens(reqSnapshot.path, result.body)) {
+              if (!agentStateSnapshot.harvestedTokens.includes(token)) {
+                agentStateSnapshot.harvestedTokens.push(token);
+              }
+            }
+          }
+        }
+      } else if (microSlotSnapshot) {
+        if (result.status === 403) {
+          microState.burnedKeys.add(reqSnapshot.identity);
+          const reserveKey = MICRO_RESERVE_KEYS[microState.nextReserveIndex];
+          if (reserveKey) {
+            microState.nextReserveIndex += 1;
+            microState.activeIdentityBySlot.set(microSlotSnapshot, reserveKey);
+            timeline.keyRotation(reqSnapshot.identity, reserveKey, tRel);
+          } else {
+            const alreadyBackedOff = microState.backoffSkipSlots.has(microSlotSnapshot);
+            if (alreadyBackedOff) {
+              microState.exhaustedSlots.add(microSlotSnapshot);
+            } else {
+              microState.backoffSkipSlots.set(microSlotSnapshot, 1);
+            }
+          }
+        }
       }
-    }
 
-    const tRel = Math.max(0, requestStarted - startedAt);
-    timeline.request({
-      tRel,
-      label: request.label,
-      identity: request.identity,
-      method: request.method,
-      path: request.path,
-      query: request.query,
-      status: result.status,
-      latencyMs: result.latencyMs,
+      timeline.request({
+        tRel,
+        label: reqSnapshot.label,
+        identity: reqSnapshot.identity,
+        method: reqSnapshot.method,
+        path: reqSnapshot.path,
+        query: reqSnapshot.query,
+        status: result.status,
+        latencyMs: result.latencyMs,
+      });
+
+      if (plan.playbook === "agent_prompt_worm" && reqSnapshot.label === "attack") {
+        recordDownstreamInfections(result, timeline, tRel);
+      }
+    })();
+
+    allInFlight.add(requestPromise);
+    const tracked = requestPromise.finally(() => {
+      allInFlight.delete(requestPromise);
+      if (pendingBySlot.get(slotKey) === tracked) {
+        pendingBySlot.delete(slotKey);
+      }
     });
-
-    if (plan.playbook === "agent_prompt_worm" && request.label === "attack") {
-      recordDownstreamInfections(result, timeline, tRel);
-    }
+    pendingBySlot.set(slotKey, tracked);
   }
+
+  await Promise.all([...allInFlight]);
 
   if (status === "complete" && error) status = "incomplete";
   timeline.finish(status, error);

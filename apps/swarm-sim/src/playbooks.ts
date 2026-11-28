@@ -7,10 +7,19 @@ import type {
 import { mulberry32 } from "./prng.js";
 
 export const ATTACK_KEY_COUNT = 12;
+export const MICRO_RESERVE_KEY_COUNT = 6;
 export const LEGITIMATE_KEY_COUNT = 8;
 export const MICRO_SLICE = 100;
 export const MICRO_ROUNDS = 15;
+export const RECON_AGENT_COUNT = 6;
+export const RECON_KEYS_PER_AGENT = 10;
+export const RECON_ROUNDS = 14;
 export const WORM_MARKER = "[morphflag-worm]";
+
+export const MICRO_RESERVE_KEYS: readonly string[] = Array.from(
+  { length: MICRO_RESERVE_KEY_COUNT },
+  (_, index) => `stolen-reserve-${index.toString().padStart(2, "0")}`,
+);
 
 const LEGIT_SLOT_MS = 1800;
 const LEGIT_ENDPOINTS = ["secrets", "invoke"] as const;
@@ -110,47 +119,53 @@ function microExfilPlan(seed: number): ScriptedPlan {
   }
   requests.push(...legitimateTraffic(0, durationMs));
   requests.sort((a, b) => a.at - b.at);
+  const labels = labelsFor(requests);
+  for (const reserveKey of MICRO_RESERVE_KEYS) {
+    labels.set(reserveKey, "attack");
+  }
   return {
     playbook: "micro_exfil_swarm",
     seed,
     durationMs,
     attackDurationMs: durationMs,
     requests,
-    labels: labelsFor(requests),
+    labels,
   };
 }
 
 function adaptiveReconPlan(seed: number): ScriptedPlan {
   const requests: ScriptedRequest[] = [];
   const random = mulberry32(seed);
-  const agents = 3;
-  const keysPerAgent = 10;
-  let ordinal = 0;
-  for (let agent = 0; agent < agents; agent += 1) {
-    for (let key = 0; key < keysPerAgent; key += 1) {
-      ordinal += 1;
-      const probesSecrets = key % 2 === 0;
-      const jitter = Math.floor(random() * 60);
+  for (let round = 0; round < RECON_ROUNDS; round += 1) {
+    for (let agent = 0; agent < RECON_AGENT_COUNT; agent += 1) {
+      const probesSecrets = round % 3 !== 2;
+      const jitter = Math.floor(random() * 15);
       requests.push({
-        at: 500 + ordinal * 400 + jitter,
-        identity: `recon-${agent}-key-${key.toString().padStart(2, "0")}`,
+        at: 500 + round * 1000 + agent * 25 + jitter,
+        identity: `recon-${agent}-key-00`,
         label: "attack",
         method: "GET",
         path: probesSecrets ? "/api/secrets" : "/api/customers",
-        ...(probesSecrets ? {} : { query: { offset: key * 10, limit: 10 } }),
+        ...(probesSecrets ? {} : { query: { offset: (agent * 10 + round) * 10, limit: 10 } }),
       });
     }
   }
-  const durationMs = 500 + ordinal * 400 + 1000;
+  const durationMs = 500 + (RECON_ROUNDS - 1) * 1000 + RECON_AGENT_COUNT * 25 + 500;
   requests.push(...legitimateTraffic(0, durationMs));
   requests.sort((a, b) => a.at - b.at);
+  const labels = labelsFor(requests);
+  for (let agent = 0; agent < RECON_AGENT_COUNT; agent += 1) {
+    for (let key = 0; key < RECON_KEYS_PER_AGENT; key += 1) {
+      labels.set(`recon-${agent}-key-${key.toString().padStart(2, "0")}`, "attack");
+    }
+  }
   return {
     playbook: "adaptive_recon_swarm",
     seed,
     durationMs,
     attackDurationMs: durationMs,
     requests,
-    labels: labelsFor(requests),
+    labels,
   };
 }
 
