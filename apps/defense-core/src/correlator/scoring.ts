@@ -8,7 +8,7 @@ import { fnv1a32 } from "@morphflag/sdk";
  */
 
 export const WINDOW_MS = 30_000;
-export const SYNC_WINDOW_MS = 2_000;
+export const SYNC_WINDOW_MS = 800;
 export const EDGE_COS = 0.8;
 export const EDGE_TIGHT = 0.5;
 export const TOP_K = 5;
@@ -94,7 +94,7 @@ export function pairTightness(
 ): number {
   const forward = clusterTightness(a, b, syncWindowMs);
   const backward = clusterTightness(b, a, syncWindowMs);
-  return clamp01(Math.sqrt(forward * backward));
+  return clamp01(Math.min(forward, backward));
 }
 
 export function swarmScore(observations: readonly RequestObservation[], identityId: string): number {
