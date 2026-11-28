@@ -78,7 +78,13 @@ export function Topology({ state }: { state: TopologyState }) {
           <div className="topology-column">
             <div className="hub hub--production">
               <span className="hub__dot" />
-              Production
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="square" strokeLinejoin="miter" style={{ marginRight: 4 }}>
+                <rect x="2" y="2" width="20" height="8" />
+                <rect x="2" y="14" width="20" height="8" />
+                <line x1="6" y1="6" x2="6.01" y2="6" />
+                <line x1="6" y1="18" x2="6.01" y2="18" />
+              </svg>
+              Production Active
             </div>
             <div className="hub-nodes">
               {production.length === 0 ? (
@@ -92,6 +98,11 @@ export function Topology({ state }: { state: TopologyState }) {
           <div className="topology-column">
             <div className="hub hub--honeypot">
               <span className="hub__dot" />
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: 4 }}>
+                <circle cx="12" cy="12" r="10" />
+                <circle cx="12" cy="12" r="6" />
+                <circle cx="12" cy="12" r="2" />
+              </svg>
               Shadow Honeypot
             </div>
             <div className="hub-nodes">

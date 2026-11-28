@@ -113,23 +113,62 @@ export function WarRoom() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand__mark" aria-hidden="true">
-            MF
-          </span>
+          <div className="brand__mark" aria-hidden="true">
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+          </div>
           <div>
             <h1>MorphFlag War-Room</h1>
             <p className="brand__sub">
-              Moving-target defense · self-hosted Flagsmith local evaluation
+              Tactical Moving-Target Defense · Flagsmith local evaluation
             </p>
           </div>
         </div>
         <div className="topbar__right">
           <span className={`stream-chip ${state.connected ? "is-live" : "is-down"}`}>
-            {state.connected ? "STREAM LIVE" : "STREAM DISCONNECTED"}
+            {state.connected ? "Stream Live" : "Stream Disconnected"}
           </span>
-          {state.stale ? <span className="stale-pill">STALE TOPOLOGY</span> : null}
+          {state.stale ? <span className="stale-pill">Stale Topology</span> : null}
+          <Link className="nav-link" href="/portal">
+            <span>Portal Demo</span>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="square"
+              strokeLinejoin="miter"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </Link>
           <Link className="nav-link" href="/benchmark">
-            Benchmark Lab →
+            <span>Benchmark Lab</span>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="square"
+              strokeLinejoin="miter"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
           </Link>
         </div>
       </header>
