@@ -132,17 +132,17 @@ MorphFlag cleanly separates **live behavioral detection** (in-process) from **co
 
 ```mermaid
 flowchart LR
-    REQ["Incoming API Request<br/>(API Key / NHI Identity)"] --> COR["Correlator<br/>(30s Sliding Window)<br/>Computes 5 Live Traits"]
-    COR -->|"Inline Traits<br/>(Zero DB Reads)"| RES["PolicyResolver<br/>(Flagsmith Local Eval<br/>&lt; 2ms p95, In-Memory)"]
-    RES -->|"production"| PROD["Real Production Data<br/>(200 OK passthrough)"]
-    RES -->|"mutate"| MUT["SchemaMutator<br/>(Perturbation + Jitter)"]
-    RES -->|"honeypot"| HNY["HoneypotEngine<br/>(Deterministic Decoys + Canary Trap)"]
-    RES -->|"quarantine"| QRN["East-West Kill-Switch<br/>(403 lateral_exec_disabled)"]
-    HNY -->|"Canary Reused"| TRIP["CanaryTripwire<br/>(Cluster-Sticky Alert)"]
+    REQ["Incoming API Request"] --> COR["Correlator (30s Sliding Window)"]
+    COR -->|5 inline live traits| RES["PolicyResolver (In-Memory Local Eval)"]
+    RES -->|production| PROD["Real Production Data (200 OK)"]
+    RES -->|mutate| MUT["SchemaMutator (Jitter and Noise)"]
+    RES -->|honeypot| HNY["HoneypotEngine (Synthetic Decoys)"]
+    RES -->|quarantine| QRN["East-West Kill-Switch (403)"]
+    HNY -->|Canary token reused| TRIP["CanaryTripwire (Cluster Alert)"]
     TRIP --> BT["Autonomous Blue-Team Agent"]
-    COR -->|"Cluster Alert"| BT
-    BT -->|"Bounded Mutation + Audit<br/>(Management API + LIFO Rollback)"| FS["Self-Hosted Flagsmith<br/>(Environment Doc Refresh)"]
-    FS -.->|"3s Poll / Push Refresh"| RES
+    COR -->|Swarm alert| BT
+    BT -->|Bounded update and audit| FS["Self-Hosted Flagsmith"]
+    FS -.->|3s poll or push refresh| RES
 ```
 
 #### 1. Live Behavioral Signals (`apps/defense-core/src/correlator`)
