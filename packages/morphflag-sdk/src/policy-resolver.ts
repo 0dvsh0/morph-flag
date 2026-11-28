@@ -35,7 +35,7 @@ export interface PolicyResolverOptions {
   flagsmithClient?: FlagsmithLike;
 }
 
-const REFRESH_TIMEOUT_MS = 2000;
+const REFRESH_TIMEOUT_MS = 4000;
 const DEFAULT_API_URL = "http://localhost:8000/api/v1/";
 
 function errorMessage(error: unknown): string {
@@ -63,7 +63,7 @@ function createFlagsmithClient(
     apiUrl,
     enableLocalEvaluation: true,
     environmentRefreshIntervalSeconds: refreshIntervalSeconds,
-    requestTimeoutSeconds: 2,
+    requestTimeoutSeconds: 4,
     retries: 0,
     enableAnalytics: false,
   };
