@@ -68,17 +68,50 @@ function download(filename: string, contents: string, mime: string): void {
 }
 
 interface ChartDefinition {
-  key: "MTTC_ms" | "real_bytes_leaked" | "worm_R0" | "false_positive_rate";
+  key:
+    | "MTTC_ms"
+    | "real_bytes_leaked"
+    | "canary_bytes_exfiltrated"
+    | "attacker_key_rotations"
+    | "worm_R0"
+    | "false_positive_rate";
   label: string;
-  format: (value: number | null) => string;
-  /** A lower value is better for every benchmark metric. */
-  direction: "lower";
+  format: (value: number | null, playbook: string, row?: BenchmarkBundleRow) => string;
+  /** Lower is better for leakage/FPR/MTTC/R0/rotations; higher is better for deception. */
+  direction: "lower" | "higher";
 }
 
 const CHARTS: ChartDefinition[] = [
-  { key: "MTTC_ms", label: "MTTC (ms)", format: formatMetric, direction: "lower" },
-  { key: "real_bytes_leaked", label: "Real bytes leaked", format: formatMetric, direction: "lower" },
-  { key: "worm_R0", label: "Worm R0", format: formatMetric, direction: "lower" },
+  { key: "MTTC_ms", label: "MTTC (ms)", format: (v) => formatMetric(v), direction: "lower" },
+  {
+    key: "real_bytes_leaked",
+    label: "Real bytes leaked",
+    format: (v) => (v === null ? "no data" : `${formatMetric(v)} B`),
+    direction: "lower",
+  },
+  {
+    key: "canary_bytes_exfiltrated",
+    label: "Canary bytes fed / Tripwires hit",
+    format: (v, _playbook, row) => {
+      if (v === null) return "no data";
+      const hits = row?.canary_hits ?? 0;
+      return `${formatMetric(v)} B · ${hits} ${hits === 1 ? "hit" : "hits"}`;
+    },
+    direction: "higher",
+  },
+  {
+    key: "attacker_key_rotations",
+    label: "Attacker key rotations (stealth)",
+    format: (v) => formatMetric(v),
+    direction: "lower",
+  },
+  {
+    key: "worm_R0",
+    label: "Worm R0",
+    format: (v, playbook) =>
+      playbook !== "agent_prompt_worm" ? "N/A (non-worm playbook)" : formatMetric(v),
+    direction: "lower",
+  },
   {
     key: "false_positive_rate",
     label: "False positive rate",
@@ -92,8 +125,19 @@ function metricValue(row: BenchmarkBundleRow, key: ChartDefinition["key"]): numb
   return typeof value === "number" ? value : null;
 }
 
-function Chart({ chart, rows }: { chart: ChartDefinition; rows: BenchmarkBundleRow[] }) {
-  const maximum = Math.max(0, ...rows.map((row) => metricValue(row, chart.key) ?? 0));
+function Chart({
+  chart,
+  rows,
+  playbook,
+}: {
+  chart: ChartDefinition;
+  rows: BenchmarkBundleRow[];
+  playbook: string;
+}) {
+  const isNonWormR0 = chart.key === "worm_R0" && playbook !== "agent_prompt_worm";
+  const maximum = isNonWormR0
+    ? 0
+    : Math.max(0, ...rows.map((row) => metricValue(row, chart.key) ?? 0));
   return (
     <section className="chart" aria-label={chart.label}>
       <h3 className="chart__title">{chart.label}</h3>
@@ -112,7 +156,7 @@ function Chart({ chart, rows }: { chart: ChartDefinition; rows: BenchmarkBundleR
                 />
               </span>
               <span className="bar-row__value">
-                {row ? chart.format(value) : "no data"}
+                {row ? chart.format(value, playbook, row) : "no data"}
               </span>
             </div>
           );
@@ -215,19 +259,46 @@ export function BenchmarkLab() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand__mark" aria-hidden="true">
-            MF
-          </span>
+          <div className="brand__mark" aria-hidden="true">
+            <svg
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+          </div>
           <div>
             <h1>Research Benchmark Lab</h1>
             <p className="brand__sub">
-              Same playbook, same seed, three defense strategies
+              Tactical Moving-Target Defense · Seeded Strategy Comparison
             </p>
           </div>
         </div>
         <div className="topbar__right">
+          <Link className="nav-link" href="/portal">
+            <span>Portal Demo</span>
+          </Link>
           <Link className="nav-link" href="/">
-            ← War-Room
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="square"
+              strokeLinejoin="miter"
+            >
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+            <span>War-Room</span>
           </Link>
         </div>
       </header>
@@ -289,7 +360,12 @@ export function BenchmarkLab() {
             </label>
 
             <button className="button button--primary" type="submit" disabled={starting}>
-              {starting ? "Starting…" : "Run all three modes"}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <polygon points="5 3 19 12 5 21 5 3" />
+                </svg>
+                {starting ? "Starting…" : "Run all three modes"}
+              </span>
             </button>
             {submitError ? <p className="control-message control-message--error">{submitError}</p> : null}
           </form>
@@ -326,8 +402,13 @@ export function BenchmarkLab() {
                       ) : summary?.metrics ? (
                         <p className="mode-status__metric">
                           MTTC {formatMetric(summary.metrics.MTTC_ms)} · R0{" "}
-                          {formatMetric(summary.metrics.worm_R0)} · leak{" "}
-                          {summary.metrics.real_bytes_leaked} B
+                          {run.playbook !== "agent_prompt_worm"
+                            ? "N/A (non-worm playbook)"
+                            : formatMetric(summary.metrics.worm_R0)}{" "}
+                          · leak {summary.metrics.real_bytes_leaked} B · canary{" "}
+                          {summary.metrics.canary_bytes_exfiltrated} B · hits{" "}
+                          {summary.metrics.canary_hits} · rot{" "}
+                          {summary.metrics.attacker_key_rotations ?? 0}
                         </p>
                       ) : null}
                     </article>
@@ -362,7 +443,14 @@ export function BenchmarkLab() {
                 onClick={handleExport}
                 disabled={!bundle}
               >
-                Export JSON + CSV
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
+                  Export JSON + CSV
+                </span>
               </button>
               {run?.status === "complete" ? (
                 <button
@@ -371,7 +459,13 @@ export function BenchmarkLab() {
                   onClick={() => void loadBundle(run.runId)}
                   disabled={exporting}
                 >
-                  {exporting ? "Exporting…" : "Retry export"}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                      <polyline points="1 4 1 10 7 10" />
+                      <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+                    </svg>
+                    {exporting ? "Exporting…" : "Retry export"}
+                  </span>
                 </button>
               ) : null}
             </div>
@@ -394,7 +488,7 @@ export function BenchmarkLab() {
           ) : (
             <div className="chart-grid">
               {CHARTS.map((chart) => (
-                <Chart chart={chart} rows={rows} key={chart.key} />
+                <Chart chart={chart} rows={rows} playbook={bundle?.playbook ?? playbook} key={chart.key} />
               ))}
             </div>
           )}
@@ -417,6 +511,8 @@ function bundleToCsv(bundle: BenchmarkBundle): string {
     "MTTC_ms",
     "real_bytes_leaked",
     "canary_bytes_exfiltrated",
+    "canary_hits",
+    "attacker_key_rotations",
     "worm_R0",
     "false_positive_rate",
     "flagsmith_mutations_log",
@@ -433,6 +529,8 @@ function bundleToCsv(bundle: BenchmarkBundle): string {
         row.MTTC_ms === null ? "not_contained" : String(row.MTTC_ms),
         String(row.real_bytes_leaked),
         String(row.canary_bytes_exfiltrated),
+        String(row.canary_hits ?? 0),
+        String(row.attacker_key_rotations ?? 0),
         String(row.worm_R0),
         String(row.false_positive_rate),
         escape(JSON.stringify(row.flagsmith_mutations_log)),
